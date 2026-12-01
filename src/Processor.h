@@ -206,6 +206,7 @@ private:
   void timerCallback() override;
   void handleAsyncUpdate() override;
   [[nodiscard]] bool refreshHostParameterInfo();
+  void syncLatencySamples();
   void acquireEngine() noexcept;
   void acquireDryScratch() noexcept;
   [[nodiscard]] const PreparedEngine *automationEngine() const noexcept;

@@ -240,7 +240,10 @@ public:
 
   [[nodiscard]] double sampleRate() const noexcept { return sampleRate_; }
   [[nodiscard]] int blockSize() const noexcept { return blockSize_; }
+  [[nodiscard]] int latencySamples() const noexcept { return latencySamples_; }
   [[nodiscard]] int inputChannels() const noexcept { return inputChannels_; }
+  void captureDryInput(const float *const *hostInputs, float *const *dryOutputs,
+                       int frames) noexcept;
   [[nodiscard]] std::uint64_t buildGeneration() const noexcept {
     return buildGeneration_;
   }
@@ -289,9 +292,11 @@ private:
     std::uint32_t line{};
   };
 
-  PreparedEngine(double sampleRate, int blockSize, ProgramHandle program,
-                 InstanceHandle instance, int inputChannels, int outputChannels,
+  PreparedEngine(double sampleRate, int blockSize, int latencySamples,
+                 ProgramHandle program, InstanceHandle instance,
+                 int inputChannels, int outputChannels,
                  std::vector<float> inputSlab, std::vector<float> outputSlab,
+                 std::vector<float> dryDelay,
                  std::vector<BufferStorage> bufferStorage,
                  std::vector<BufferMapping> bufferMappings) noexcept;
 
@@ -361,6 +366,7 @@ private:
   std::shared_ptr<SeedValues> parameterSeed_;
   double sampleRate_{};
   int blockSize_{};
+  int latencySamples_{};
   ProgramHandle program_;
   int inputChannels_{};
   int outputChannels_{};
@@ -368,6 +374,8 @@ private:
   std::array<float, static_cast<std::size_t>(pluginTotalInputChannels)>
       inputDefaults_{};
   std::vector<float> outputSlab_;
+  std::vector<float> dryDelay_;
+  int dryDelayCursor_{};
   std::vector<BufferStorage> bufferStorage_;
   // Onda instances retain the bound slab and buffer pointers. Declaring the
   // instance after their storage makes it the first of these members destroyed.

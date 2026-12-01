@@ -39,6 +39,7 @@ struct WorkerStatus {
   bool usingProjectImage{};
   std::uint64_t engineGeneration{};
   int blockSize{};
+  int latencySamples{};
   std::vector<ParameterMapping> mappings;
   std::vector<ParameterMapping> controls;
   std::vector<BufferMapping> buffers;
@@ -94,7 +95,7 @@ public:
       std::function<BuildResult(const ProjectImage &, Product, double, int,
                                 const std::optional<ParameterValues> &)>;
   using ParameterSource = std::function<HostParameterValues()>;
-  using ParameterMappingsChanged = std::function<void()>;
+  using HostInterfaceChanged = std::function<void()>;
   using RetirementObserver = void (*)(PreparedEngine *) noexcept;
 
   Worker(Product product, SpscSlot<PreparedEngine *> &replacements,
@@ -104,7 +105,7 @@ public:
          RetirementObserver retirementObserver = nullptr,
          ParameterSource parameterSource = {},
          ProjectBuildFunction projectBuildFunction = {},
-         ParameterMappingsChanged parameterMappingsChanged = {});
+         HostInterfaceChanged hostInterfaceChanged = {});
   ~Worker();
 
   Worker(const Worker &) = delete;
@@ -163,6 +164,9 @@ public:
   [[nodiscard]] bool takeProjectStateChange();
   [[nodiscard]] bool hasPreparedEngine() const noexcept {
     return hasPreparedEngine_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] int latencySamples() const noexcept {
+    return latencySamples_.load(std::memory_order_acquire);
   }
   [[nodiscard]] std::uint64_t requestGeneration() const noexcept {
     return requestGeneration_.load(std::memory_order_acquire);
@@ -223,10 +227,10 @@ private:
   [[nodiscard]] HostParameterValues parameterValuesLocked() const;
   void deactivateStatus() noexcept;
   // Caller holds mutex_. The callback only schedules message-thread work.
-  void
-  setParameterMappings(std::vector<ParameterMapping> mappings,
-                       std::vector<ParameterMapping> controls = {}) noexcept;
-  void clearPublishedInterface() noexcept;
+  void setHostInterface(std::vector<ParameterMapping> mappings,
+                        std::vector<ParameterMapping> controls = {},
+                        int latencySamples = 0) noexcept;
+  void clearPublishedInterface(bool resetLatency = true) noexcept;
   void reportFailure(const char *message) noexcept;
   void collectRetired() noexcept;
   void destroy(PreparedEngine *engine) noexcept;
@@ -275,7 +279,7 @@ private:
   ProjectBuildFunction projectBuildFunction_;
   // Must support concurrent non-realtime reads and outlive the worker.
   ParameterSource parameterSource_;
-  ParameterMappingsChanged parameterMappingsChanged_;
+  HostInterfaceChanged hostInterfaceChanged_;
   RetirementObserver retirementObserver_{};
 
   mutable std::mutex mutex_;
@@ -296,6 +300,7 @@ private:
   bool workerStopped_{};
   std::atomic<bool> projectStateChanged_{};
   std::atomic<bool> hasPreparedEngine_{};
+  std::atomic<int> latencySamples_{};
   std::atomic<bool> hasPendingSeedValues_{};
   std::atomic<std::uint64_t> publishedStatusRevision_{};
   std::atomic<std::uint64_t> requestGeneration_{};

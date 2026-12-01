@@ -3,6 +3,7 @@
 #include "StateFormat.h"
 #include "TemporaryDirectory.h"
 #include "TestNumeric.h"
+#include "TestWait.h"
 #include "Vst3TestSupport.h"
 #include "Vst3RealtimeTestSupport.h"
 #include "Vst3InputTests.h"
@@ -150,6 +151,98 @@ struct ProductExpectation {
     }
     reference.end(64);
   }
+  instance.releaseResources();
+  return true;
+}
+
+[[nodiscard]] bool smokeLatency(juce::AudioPluginInstance &instance) {
+  const auto source =
+      juce::File{onda::plugin::pathToJuce(testTemporaryRoot() / "vst3-latency.onda")};
+  if (!source.replaceWithText(
+          "latency BLOCK_SIZE / 2\n"
+          "outs { out1 }\n"
+          "event note_on(id: i32, channel: i32, key: i32, velocity: f32) {}\n"
+          "event note_off(id: i32, channel: i32, key: i32, velocity: f32) {}\n"
+          "sample { out1 = 0.0 }\n"))
+    return false;
+  instance.setNonRealtime(true);
+  setOndaProgram(instance, source);
+  instance.prepareToPlay(48'000.0, 64);
+  if (!check(instance.getLatencySamples() == 32,
+             instance.getName() + " reported latency " +
+                 juce::String(instance.getLatencySamples()) +
+                 " instead of 32 at block size 64"))
+    return false;
+  instance.releaseResources();
+  instance.prepareToPlay(48'000.0, 128);
+  if (!check(instance.getLatencySamples() == 64,
+             instance.getName() + " reported latency " +
+                 juce::String(instance.getLatencySamples()) +
+                 " instead of 64 at block size 128"))
+    return false;
+  instance.releaseResources();
+
+  // Verify OndaFX delays bypassed dry audio by the declared latency through
+  // the exported VST3 wrapper (and runs cleanly under the realtime auditor).
+  const auto bypassSource = juce::File{
+      onda::plugin::pathToJuce(testTemporaryRoot() / "vst3-latency-bypass.onda")};
+  if (!bypassSource.replaceWithText(
+          "latency 5\n"
+          "outs { out1 }\n"
+          "event note_on(id: i32, channel: i32, key: i32, velocity: f32) {}\n"
+          "event note_off(id: i32, channel: i32, key: i32, velocity: f32) {}\n"
+          "sample { out1 = 0.0 }\n"))
+    return false;
+  setOndaProgram(instance, bypassSource);
+  instance.setNonRealtime(false);
+  instance.prepareToPlay(48'000.0, 16);
+  if (!check(instance.getLatencySamples() == 5,
+             instance.getName() + " did not report 5-sample latency"))
+    return false;
+  auto *const bypass =
+      instance.getParameters()[ONDA_PLUGIN_PARAMETER_SLOTS +
+                               onda::plugin::pluginControlInputs];
+  bypass->setValueNotifyingHost(1.0F);
+  const auto channels =
+      juce::jmax(ONDA_PLUGIN_INPUT_CHANNELS, ONDA_PLUGIN_OUTPUT_CHANNELS);
+  juce::AudioBuffer<float> audio(channels, 16);
+  audio.clear();
+  if constexpr (ONDA_PLUGIN_INPUT_CHANNELS > 0)
+    audio.setSample(0, 0, 1.0F);
+  juce::MidiBuffer midi;
+  instance.processBlock(audio, midi);
+  const auto expectDelayedDry =
+      instance.getName() == "OndaFX" && ONDA_PLUGIN_INPUT_CHANNELS > 0;
+  for (int frame = 0; frame < 16; ++frame) {
+    const auto expected = (expectDelayedDry && frame == 5) ? 1.0F : 0.0F;
+    if (!check(std::abs(audio.getSample(0, frame) - expected) < 1.0e-6F,
+               instance.getName() + " bypassed dry impulse at frame " +
+                   juce::String(frame) + ": actual " +
+                   juce::String(audio.getSample(0, frame)) + ", expected " +
+                   juce::String(expected)))
+      return false;
+  }
+  bypass->setValueNotifyingHost(0.0F);
+
+  // Live file edit while active must notify the VST3 host via kLatencyChanged
+  // without requiring releaseResources()/prepareToPlay().
+  if (!bypassSource.replaceWithText(
+          "latency 13\n"
+          "outs { out1 }\n"
+          "event note_on(id: i32, channel: i32, key: i32, velocity: f32) {}\n"
+          "event note_off(id: i32, channel: i32, key: i32, velocity: f32) {}\n"
+          "sample { out1 = 0.0 }\n"))
+    return false;
+  if (!check(test::waitUntil(
+                 [&] { return instance.getLatencySamples() == 13; },
+                 [] {
+                   juce::MessageManager::getInstance()->runDispatchLoopUntil(
+                       10);
+                 }),
+             instance.getName() +
+                 " did not publish live latency change (13) while active"))
+    return false;
+
   instance.releaseResources();
   return true;
 }
@@ -488,6 +581,8 @@ bool smokeSavedProject(juce::VST3PluginFormatHeadless &format,
   secondInstance->releaseResources();
   succeeded &= check(smokeLoadedProgram(*instance),
                      description.name + " smokeLoadedProgram failed");
+  succeeded &= check(smokeLatency(*instance),
+                     description.name + " smokeLatency failed");
   succeeded &= check(smokeSavedProject(format, description, *instance),
                      description.name + " saved-project restoration failed");
   succeeded &= check(smokeAutomation(*instance),

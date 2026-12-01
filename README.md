@@ -113,6 +113,15 @@ element type and channel count. Project assets provide immutable defaults.
 Your DAW project saves the program, buffer data, and plugin settings. If linked
 files are unavailable when reopening it, the plugin restores the saved version.
 
+## Latency
+
+If an Onda program declares `latency <samples>` (for example, forwarding
+`<instance>.latency` from standard-library processors that declare latency),
+the plugin reports that delay in host samples to the DAW for automatic delay
+compensation and notifies the host when the compiled latency changes. `OndaFX`
+delays its bypassed dry path by the same sample count so bypass transitions
+stay time-aligned. Unloaded instances report zero latency.
+
 ## Build
 
 Requires CMake 3.24+, Ninja, and a C++20 compiler. Linux also needs X11,

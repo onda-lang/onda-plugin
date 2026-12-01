@@ -13,7 +13,8 @@ same processing path. A 5 ms wet/dry crossfade advances once per real sample
 after DSP, independently of block and MIDI segmentation. Reversals start at the
 current mix; empty callbacks do not advance it. The first rendered callback
 settles to its bypass state. Settled bypass returns main dry input for effects
-and silence for instruments. The scope captures the audible mixed output.
+— delayed by the active engine's declared latency — and silence for
+instruments. The scope captures the audible mixed output.
 An immutable presentation snapshot gives mapped slots their compiled Onda
 names, units, defaults, discrete step counts, and ABI-backed plain-value text.
 Enum descriptors are shared by array elements and snapshots. Host value text and
@@ -22,8 +23,9 @@ i32 ordinal conversion. Host text parsing prioritizes exact member labels over
 identifier aliases and case-insensitive matches. VST3 exposes enums as choice
 lists and singleton enums as read-only lists. Member or label changes invalidate
 host presentation even when the numeric domain stays unchanged.
-The worker schedules a message-thread parameter-info notification only when
-that mapping changes; the audio thread never reads presentation metadata.
+The worker schedules a message-thread host-interface notification only when
+parameter mappings, control mappings, or declared latency change; the audio
+thread never reads presentation metadata or updates host latency.
 Bypass queues update the wrapper-owned boolean atomically. Its message-thread
 timer delivers coalesced listener notifications with host origin, keeping TLS
 initialization and listener locks out of processing and avoiding host edit echoes.
@@ -67,6 +69,9 @@ Construction validates:
 
 - audio flattens to no more than the combined main/control input capacity and
   output channel count, and every channel is `f32`;
+- declared program latency (`onda_program_latency_samples`) fits JUCE's signed
+  32-bit sample range and, for effects with passthrough channels, the engine's
+  64 MiB bypass delay buffer cap;
 - supplied buffer bindings are Onda-owned immutable project defaults or explicit
   read-only file assets with matching element type and a compatible channel count;
 - canonical MIDI and host-context payload names, order, scalar shapes, and
@@ -563,7 +568,14 @@ the replacement.
 Fallback is silence for the instrument and same-index dry pass-through for the
 effect. Double-precision processing is not advertised. A loaded program advertises
 an infinite VST3 tail because arbitrary DSP may sustain indefinitely; an unloaded
-plugin reports no tail. MIDI filtering rejects unsupported system/SysEx and
+plugin reports no tail. Declared program latency is published through JUCE's
+`setLatencySamples` (emitting VST3 `kLatencyChanged` on change) from the
+message thread, both synchronously at the end of message-thread host
+preparation and asynchronously when the worker updates the published interface;
+non-message-thread preparation defers the update through `AsyncUpdater`.
+Effects preallocate a per-engine dry bypass ring buffer on the worker thread
+when latency is positive, feed it on every active callback, and clear it on
+`reset()`. MIDI filtering rejects unsupported system/SysEx and
 malformed channel packets before constructing an owning JUCE message.
 The exported wrapper filters SysEx before JUCE's VST3 conversion as well.
 One callback accepts at most 4,096 MIDI event-list entries and MIDI-controller

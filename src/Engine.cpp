@@ -27,6 +27,9 @@ static_assert(sizeof(std::int64_t) == 8U);
 
 constexpr std::size_t runtimeBatchCapacity = 64U * 1024U;
 constexpr std::size_t maximumPendingLogEntries = runtimeLogQueueCapacity - 1U;
+constexpr std::size_t maximumBypassDelayBytes = 64U * 1024U * 1024U;
+constexpr std::size_t maximumBypassDelaySamples =
+    maximumBypassDelayBytes / sizeof(float);
 
 template <typename Unsigned>
 Unsigned readLittleEndian(const std::uint8_t *bytes) noexcept {
@@ -543,15 +546,17 @@ bool PreparedEngine::trigger(const EventBinding &binding,
 }
 
 PreparedEngine::PreparedEngine(
-    const double sampleRate, const int blockSize, ProgramHandle program,
-    InstanceHandle instance, const int inputChannels, const int outputChannels,
-    std::vector<float> inputSlab, std::vector<float> outputSlab,
+    const double sampleRate, const int blockSize, const int latencySamples,
+    ProgramHandle program, InstanceHandle instance, const int inputChannels,
+    const int outputChannels, std::vector<float> inputSlab,
+    std::vector<float> outputSlab, std::vector<float> dryDelay,
     std::vector<BufferStorage> bufferStorage,
     std::vector<BufferMapping> bufferMappings) noexcept
     : sampleRate_(sampleRate), blockSize_(blockSize),
-      program_(std::move(program)), inputChannels_(inputChannels),
-      outputChannels_(outputChannels), inputSlab_(std::move(inputSlab)),
-      outputSlab_(std::move(outputSlab)),
+      latencySamples_(latencySamples), program_(std::move(program)),
+      inputChannels_(inputChannels), outputChannels_(outputChannels),
+      inputSlab_(std::move(inputSlab)), outputSlab_(std::move(outputSlab)),
+      dryDelay_(std::move(dryDelay)),
       bufferStorage_(std::move(bufferStorage)), instance_(std::move(instance)),
       bufferMappings_(std::move(bufferMappings)) {
   smoothedParameterTypes_.fill(-1);
@@ -964,6 +969,28 @@ PreparedEngine::build(std::shared_ptr<const CompileResult> compilation,
     result.diagnostic = std::move(diagnostic);
     return result;
   }
+  const auto rawLatency = onda_program_latency_samples(compiled.program.get());
+  if (rawLatency >
+      static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
+    result.diagnostic =
+        error("Onda program latency exceeds the plugin's supported range");
+    return result;
+  }
+  const auto latencySamples = static_cast<int>(rawLatency);
+  std::size_t dryDelaySamples{};
+  if constexpr (pluginPassthroughChannels > 0) {
+    if (product == Product::effect && latencySamples > 0) {
+      const auto channels =
+          static_cast<std::size_t>(pluginPassthroughChannels);
+      const auto latency = static_cast<std::size_t>(latencySamples);
+      if (latency > maximumBypassDelaySamples / channels) {
+        result.diagnostic = error(
+            "Onda program latency exceeds the plugin's bypass delay limit");
+        return result;
+      }
+      dryDelaySamples = channels * latency;
+    }
+  }
   const auto bufferCount = onda_buffer_count(compiled.program.get());
   if (bufferCount < 0) {
     result.diagnostic = error("Onda returned invalid buffer metadata");
@@ -1143,10 +1170,12 @@ PreparedEngine::build(std::shared_ptr<const CompileResult> compilation,
   }
   std::vector<float> inputSlab(inputSamples);
   std::vector<float> outputSlab(outputSamples);
+  std::vector<float> dryDelay(dryDelaySamples);
   auto engine = std::unique_ptr<PreparedEngine>(new PreparedEngine(
-      sampleRate, blockSize, compiled.program, std::move(instance), inputs,
-      outputs, std::move(inputSlab), std::move(outputSlab),
-      std::move(bufferStorage), std::move(bufferMappings)));
+      sampleRate, blockSize, latencySamples, compiled.program,
+      std::move(instance), inputs, outputs, std::move(inputSlab),
+      std::move(outputSlab), std::move(dryDelay), std::move(bufferStorage),
+      std::move(bufferMappings)));
 
   if (!engine->prepareInputDefaults(result.diagnostic) ||
       !engine->prepareRuntimeOutput(result.diagnostic))
@@ -1954,6 +1983,66 @@ EventTriggerResult PreparedEngine::triggerEvent(
   return EventTriggerResult::runtimeFailure;
 }
 
+void PreparedEngine::captureDryInput(const float *const *hostInputs,
+                                     float *const *dryOutputs,
+                                     const int frames) noexcept {
+  if constexpr (pluginPassthroughChannels > 0) {
+    if (frames <= 0)
+      return;
+    const auto count = static_cast<std::size_t>(frames);
+    if (dryDelay_.empty()) {
+      for (std::size_t channel = 0;
+           channel < static_cast<std::size_t>(pluginPassthroughChannels);
+           ++channel) {
+        std::copy_n(hostInputs[channel], count, dryOutputs[channel]);
+      }
+      return;
+    }
+    const auto delay = static_cast<std::size_t>(latencySamples_);
+    const auto cursor = static_cast<std::size_t>(dryDelayCursor_);
+    if (count < delay) {
+      const auto first = std::min(count, delay - cursor);
+      const auto second = count - first;
+      for (std::size_t channel = 0;
+           channel < static_cast<std::size_t>(pluginPassthroughChannels);
+           ++channel) {
+        auto *ring = dryDelay_.data() + channel * delay;
+        const auto *source = hostInputs[channel];
+        auto *destination = dryOutputs[channel];
+        std::copy_n(ring + cursor, first, destination);
+        std::copy_n(source, first, ring + cursor);
+        if (second > 0U) {
+          std::copy_n(ring, second, destination + first);
+          std::copy_n(source + first, second, ring);
+        }
+      }
+      dryDelayCursor_ = static_cast<int>(
+          second > 0U ? second : (cursor + first == delay ? 0U : cursor + first));
+      return;
+    }
+    const auto first = delay - cursor;
+    const auto direct = count - delay;
+    for (std::size_t channel = 0;
+         channel < static_cast<std::size_t>(pluginPassthroughChannels);
+         ++channel) {
+      auto *ring = dryDelay_.data() + channel * delay;
+      const auto *source = hostInputs[channel];
+      auto *destination = dryOutputs[channel];
+      std::copy_n(ring + cursor, first, destination);
+      if (cursor > 0U)
+        std::copy_n(ring, cursor, destination + first);
+      if (direct > 0U)
+        std::copy_n(source, direct, destination + delay);
+      std::copy_n(source + direct, delay, ring);
+    }
+    dryDelayCursor_ = 0;
+  } else {
+    (void)hostInputs;
+    (void)dryOutputs;
+    (void)frames;
+  }
+}
+
 bool PreparedEngine::reset(const ParameterState &slots) noexcept {
   applyParameters(slots);
   parametersStarted_ = false;
@@ -1961,6 +2050,8 @@ bool PreparedEngine::reset(const ParameterState &slots) noexcept {
   parametersSettleRequested_ = false;
   logicalFrame_ = 0;
   blockStarted_ = false;
+  std::fill(dryDelay_.begin(), dryDelay_.end(), 0.0F);
+  dryDelayCursor_ = 0;
   const auto status = onda_init_checked(
       instance_.get(), ONDA_INIT_PRESERVE_PINNED, &executionOutput_);
   collectExecutionOutput();

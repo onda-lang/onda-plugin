@@ -318,6 +318,7 @@ void Processor::prepareToPlay(const double sampleRate,
   synchronizeEngine();
   preparationLock.unlock();
   notifyDeferredAutomation();
+  syncLatencySamples();
 }
 
 void Processor::synchronizeEngine() {
@@ -643,6 +644,7 @@ void Processor::processAudio(juce::AudioBuffer<float> &audio,
       synchronizeEngine();
       preparationLock.unlock();
       notifyDeferredAutomation();
+      syncLatencySamples();
     }
   }
   acquireDryScratch();
@@ -728,10 +730,20 @@ void Processor::processAudio(juce::AudioBuffer<float> &audio,
     }
   }
 
-  if (product_ == Product::effect) {
-    for (int channel = 0; channel < pluginPassthroughChannels; ++channel) {
-      std::copy_n(audio.getReadPointer(channel), frames,
-                  dryScratch_->channel(static_cast<std::size_t>(channel)));
+  if constexpr (pluginPassthroughChannels > 0) {
+    if (product_ == Product::effect) {
+      std::array<const float *,
+                 static_cast<std::size_t>(pluginPassthroughChannels)>
+          dryInputs;
+      std::array<float *, static_cast<std::size_t>(pluginPassthroughChannels)>
+          dryOutputs;
+      for (int channel = 0; channel < pluginPassthroughChannels; ++channel) {
+        dryInputs[static_cast<std::size_t>(channel)] =
+            audio.getReadPointer(channel);
+        dryOutputs[static_cast<std::size_t>(channel)] =
+            dryScratch_->channel(static_cast<std::size_t>(channel));
+      }
+      active_->captureDryInput(dryInputs.data(), dryOutputs.data(), frames);
     }
   }
 
@@ -1678,10 +1690,21 @@ void Processor::timerCallback() {
 }
 
 void Processor::handleAsyncUpdate() {
-  if (refreshHostParameterInfo())
+  const auto parameterInfoChanged = refreshHostParameterInfo();
+  syncLatencySamples();
+  if (parameterInfoChanged)
     updateHostDisplay(
         juce::AudioProcessorListener::ChangeDetails{}.withParameterInfoChanged(
             true));
+}
+
+void Processor::syncLatencySamples() {
+  const auto *manager = juce::MessageManager::getInstanceWithoutCreating();
+  if (manager != nullptr && !manager->isThisTheMessageThread()) {
+    triggerAsyncUpdate();
+    return;
+  }
+  setLatencySamples(worker_->latencySamples());
 }
 
 bool Processor::refreshHostParameterInfo() {

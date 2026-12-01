@@ -135,6 +135,7 @@ target_sources(onda_processor_tests PRIVATE
     tests/RealtimeAudit.cpp
     tests/RealtimeAuditTests.cpp
     tests/BypassTests.cpp
+    tests/LatencyTests.cpp
     tests/BlockProcessingTests.cpp
     tests/AudioFpTests.cpp
     tests/PayloadLayoutTests.cpp
@@ -227,6 +228,8 @@ else()
     onda_add_test(onda_audio_thread_fp_tests core onda_processor_tests AudioThreadFpMode)
     onda_add_test(onda_event_payload_layout_tests core onda_processor_tests EventPayloadLayout)
     onda_add_test(onda_bypass_transition_tests core onda_processor_tests BypassTransitions)
+    onda_add_test(onda_latency_reporting_tests core onda_processor_tests LatencyReporting)
+    onda_add_test(onda_latency_bypass_tests core onda_processor_tests LatencyCompensatedBypass)
     onda_add_test(onda_callback_processing_tests core onda_processor_tests CallbackProcessing)
     onda_add_test(onda_callback_smoothing_tests core onda_processor_tests CallbackSmoothing)
     onda_add_test(onda_control_input_tests core onda_processor_tests ControlInputs)

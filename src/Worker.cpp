@@ -72,13 +72,13 @@ Worker::Worker(Product product, SpscSlot<PreparedEngine *> &replacements,
                const RetirementObserver retirementObserver,
                ParameterSource parameterSource,
                ProjectBuildFunction projectBuildFunction,
-               ParameterMappingsChanged parameterMappingsChanged)
+               HostInterfaceChanged hostInterfaceChanged)
     : product_(product), replacements_(replacements), retirements_(retirements),
       deactivateRequested_(deactivateRequested),
       buildFunction_(std::move(buildFunction)),
       projectBuildFunction_(std::move(projectBuildFunction)),
       parameterSource_(std::move(parameterSource)),
-      parameterMappingsChanged_(std::move(parameterMappingsChanged)),
+      hostInterfaceChanged_(std::move(hostInterfaceChanged)),
       retirementObserver_(retirementObserver),
       filesystemWatcher_(
           [this](auto paths) { filesystemChanged(std::move(paths)); }),
@@ -196,7 +196,7 @@ void Worker::loadLocked(std::filesystem::path path, const bool seedDefaults,
                          .bufferBindings = desired_.bufferBindings,
                          .projectImage = {}},
                         true);
-    clearPublishedInterface();
+    clearPublishedInterface(desired_.path.empty());
     deactivateRequested_.store(true, std::memory_order_release);
   }
   publishIncompleteProjectState();
@@ -287,7 +287,7 @@ void Worker::restore(std::filesystem::path path, ProjectImage projectImage,
     status_.hasError = false;
     status_.usingProjectImage = false;
     if (!hasProject || policy == ExistingEnginePolicy::deactivateImmediately) {
-      clearPublishedInterface();
+      clearPublishedInterface(!hasProject);
       deactivateRequested_.store(true, std::memory_order_release);
     }
     incrementStatusRevision();
@@ -584,24 +584,27 @@ void Worker::deactivateStatus() noexcept {
   status_.blockSize = 0;
 }
 
-void Worker::setParameterMappings(
-    std::vector<ParameterMapping> mappings,
-    std::vector<ParameterMapping> controls) noexcept {
-  if (status_.mappings == mappings && status_.controls == controls)
+void Worker::setHostInterface(std::vector<ParameterMapping> mappings,
+                              std::vector<ParameterMapping> controls,
+                              const int latencySamples) noexcept {
+  if (status_.mappings == mappings && status_.controls == controls &&
+      status_.latencySamples == latencySamples)
     return;
   status_.mappings = std::move(mappings);
   status_.controls = std::move(controls);
-  if (parameterMappingsChanged_) {
+  status_.latencySamples = latencySamples;
+  latencySamples_.store(latencySamples, std::memory_order_release);
+  if (hostInterfaceChanged_) {
     try {
-      parameterMappingsChanged_();
+      hostInterfaceChanged_();
     } catch (...) {
     }
   }
 }
 
-void Worker::clearPublishedInterface() noexcept {
+void Worker::clearPublishedInterface(const bool resetLatency) noexcept {
   deactivateStatus();
-  setParameterMappings({});
+  setHostInterface({}, {}, resetLatency ? 0 : status_.latencySamples);
   status_.buffers.clear();
   status_.pendingBuffers.reset();
   status_.events.clear();
@@ -651,7 +654,8 @@ bool Worker::retainActivePublication() {
     return false;
   status_.engineGeneration = retained->status.engineGeneration;
   status_.blockSize = retained->status.blockSize;
-  setParameterMappings(retained->status.mappings, retained->status.controls);
+  setHostInterface(retained->status.mappings, retained->status.controls,
+                   retained->status.latencySamples);
   status_.buffers = retained->status.buffers;
   status_.events = retained->status.events;
   status_.midi = retained->status.midi;
@@ -684,7 +688,7 @@ bool Worker::updateStatus(const Request &request, std::string message,
     if (!buffers.empty())
       status_.pendingBuffers = std::move(buffers);
   } else {
-    clearPublishedInterface();
+    clearPublishedInterface(hasError);
     status_.buffers = std::move(buffers);
   }
   status_.path = desired_.path;
@@ -1264,7 +1268,8 @@ void Worker::build(const Request &request) {
     status_.usingProjectImage = usingProjectImage;
     status_.engineGeneration = request.generation;
     status_.blockSize = result.engine->blockSize();
-    setParameterMappings(std::move(mappings), std::move(controls));
+    setHostInterface(std::move(mappings), std::move(controls),
+                     result.engine->latencySamples());
     status_.buffers = std::move(buffers);
     status_.pendingBuffers.reset();
     status_.events = std::move(events);

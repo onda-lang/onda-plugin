@@ -31,6 +31,7 @@
 #include "EnumParameterTests.h"
 #include "BypassTests.h"
 #include "BypassTestSupport.h"
+#include "LatencyTests.h"
 
 #include <juce_gui_basics/juce_gui_basics.h>
 
@@ -4807,6 +4808,8 @@ int runProcessorCases(const int argc, const char *const *argv) {
       {"ClickableMidiKeyboard", exerciseClickableMidiKeyboard},
       {"HostBypass", exerciseHostBypass},
       {"BypassTransitions", exerciseBypassTransitions},
+      {"LatencyReporting", exerciseLatencyReporting},
+      {"LatencyCompensatedBypass", exerciseLatencyCompensatedBypass},
       {"EventMetadataGating", exerciseEventMetadataGating},
       {"HostContext", exerciseHostContext},
       {"TimelineProjection", exerciseTimelineProjection},
